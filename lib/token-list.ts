@@ -21,43 +21,59 @@ export type TokenMap = Map<string, TokenInfo>;
 const cache = new Map<string, TokenMap>();
 const pending = new Map<string, Promise<TokenMap>>();
 
+/** the chain's list; rejects when it cannot be read, and a failure is not held */
 async function loadTokenList(chainId: string): Promise<TokenMap> {
   const hit = cache.get(chainId);
   if (hit) return hit;
   let p = pending.get(chainId);
   if (!p) {
     p = fetch(`/api/token-list/${chainId}`)
-      .then((r) => (r.ok ? r.json() : { tokens: {} }))
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((body: { tokens?: Record<string, TokenInfo> }) => {
         const map: TokenMap = new Map(Object.entries(body.tokens ?? {}));
         cache.set(chainId, map);
         return map;
       })
-      .catch(() => new Map<string, TokenInfo>())
       .finally(() => pending.delete(chainId));
     pending.set(chainId, p);
   }
   return p;
 }
 
-/** the chain's token map; empty until loaded, then stable for the session */
-export function useTokenList(chainId: string | number | undefined): TokenMap {
+const NO_TOKENS: TokenMap = new Map();
+
+export interface TokenListState {
+  /** empty until loaded, then stable for the session */
+  tokens: TokenMap;
+  /** a chain with no list is "ready" and empty; "failed" means a token's absence says nothing */
+  state: "loading" | "ready" | "failed";
+}
+
+/** the chain's token list, and whether it has been read */
+export function useTokenListState(chainId: string | number | undefined): TokenListState {
   const key = chainId == null ? "" : String(chainId);
-  const [map, setMap] = useState<TokenMap>(() => (key && cache.get(key)) || new Map());
+  const [read, setRead] = useState<{ key: string; tokens: TokenMap | null }>({ key: "", tokens: null });
   useEffect(() => {
     if (!key) return;
-    const hit = cache.get(key);
-    if (hit) {
-      setMap(hit);
-      return;
-    }
     let live = true;
-    void loadTokenList(key).then((m) => live && setMap(m));
+    loadTokenList(key).then(
+      (tokens) => live && setRead({ key, tokens }),
+      () => live && setRead({ key, tokens: null }),
+    );
     return () => {
       live = false;
     };
   }, [key]);
-  return map;
+  const tokens = (read.key === key && read.tokens) || cache.get(key);
+  return { tokens: tokens ?? NO_TOKENS, state: tokens ? "ready" : read.key === key && key ? "failed" : "loading" };
+}
+
+/** the chain's token map; empty until loaded, then stable for the session */
+export function useTokenList(chainId: string | number | undefined): TokenMap {
+  return useTokenListState(chainId).tokens;
 }
 
 /** Trust Wallet's per-address logo, for tokens the list does not carry */
@@ -164,6 +180,7 @@ export function declaredSymbol(symbol: string | undefined, listed: TokenMap, nat
 
 const priceCache = new Map<string, { at: number; usd: number | null }>();
 const PRICE_TTL_MS = 60_000;
+const PRICE_BATCH = 60;
 
 /** USD per token for the given contracts; entries appear as they resolve */
 export function useTokenPrices(chainId: string | number | undefined, addresses: string[]): Map<string, number> {
@@ -181,14 +198,18 @@ export function useTokenPrices(chainId: string | number | undefined, addresses: 
     });
     if (!missing.length) return;
     let live = true;
-    fetch(`/api/token-price/${key}?addresses=${missing.join(",")}`)
-      .then((r) => (r.ok ? r.json() : { prices: {} }))
-      .then((body: { prices?: Record<string, number> }) => {
-        const at = Date.now();
-        for (const a of missing) priceCache.set(`${key}:${a}`, { at, usd: body.prices?.[a] ?? null });
-        if (live) setTick((t) => t + 1);
-      })
-      .catch(() => {});
+    // the route prices this many addresses a request and drops the rest
+    for (let i = 0; i < missing.length; i += PRICE_BATCH) {
+      const chunk = missing.slice(i, i + PRICE_BATCH);
+      fetch(`/api/token-price/${key}?addresses=${chunk.join(",")}`)
+        .then((r) => (r.ok ? r.json() : { prices: {} }))
+        .then((body: { prices?: Record<string, number> }) => {
+          const at = Date.now();
+          for (const a of chunk) priceCache.set(`${key}:${a}`, { at, usd: body.prices?.[a] ?? null });
+          if (live) setTick((t) => t + 1);
+        })
+        .catch(() => {});
+    }
     return () => {
       live = false;
     };
